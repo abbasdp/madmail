@@ -374,6 +374,96 @@ async fn binary_download_route_serves_current_executable() {
     assert_eq!(body.as_ref(), exe.as_slice());
 }
 
+/// Extensionless public pages: `/info` serves the same template as `/info.html`.
+#[tokio::test]
+async fn extensionless_html_pages_resolve() {
+    use axum::body::to_bytes;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    let app = crate::www_router(crate::WwwState::new(
+        pool,
+        app_state,
+        AppConfig::default(),
+        dir.path(),
+    ));
+
+    for uri in ["/info", "/info.html", "/deploy", "/security"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+        let ctype = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ctype.contains("text/html"),
+            "uri={uri} content-type={ctype}"
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(!body.is_empty(), "uri={uri} empty body");
+    }
+
+    // Unknown extensionless path still 404s
+    let missing = app
+        .oneshot(
+            Request::builder()
+                .uri("/no-such-page-xyz")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+/// Same as extensionless pages, but with a real on-disk www_dir (production mode).
+#[tokio::test]
+async fn extensionless_with_external_www_dir() {
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use std::path::PathBuf;
+
+    let www = PathBuf::from("/var/lib/madmail/www");
+    if !www.join("info.html").is_file() {
+        eprintln!("skip: no /var/lib/madmail/www/info.html");
+        return;
+    }
+
+    let pool = init_memory_db().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.www_dir = Some(www);
+    let app_state = Arc::new(AppState::new(dir.path(), pool.clone()));
+    let app = crate::www_router(crate::WwwState::new(pool, app_state, cfg, dir.path()));
+
+    for uri in ["/info", "/info.html", "/deploy"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+    }
+}
+
 #[tokio::test]
 async fn webimap_send_oversize_returns_message_file_too_big() {
     use axum::body::to_bytes;
