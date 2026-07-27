@@ -658,14 +658,23 @@ pub async fn catch_all(
     if path.is_empty() {
         return index(State(st), headers).await.into_response();
     }
+    // Explicit HTML templates: /info.html, /deploy.html, …
     if path.ends_with(".html") {
         return template_page(State(st), headers, axum::extract::Path(path))
             .await
             .into_response();
     }
+    // Static assets (css/js/images) before extensionless HTML, so real files win.
     if let Some(resp) = serve_bytes(&st, &path) {
         return resp.into_response();
     }
+    // Clean URLs: /info → info.html, /apps → apps/index.html, /apps/index → apps/index.html
+    if let Some(html_name) = resolve_extensionless_html(&path, st.www_dir.as_deref()) {
+        return template_page(State(st), headers, axum::extract::Path(html_name))
+            .await
+            .into_response();
+    }
+    // Contact-sharing slug pages (only when no matching HTML page exists).
     if let Some(contact) = lookup_shared_contact(&st, &path).await {
         return render_template(
             &st,
@@ -677,6 +686,39 @@ pub async fn catch_all(
         .into_response();
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Map extensionless public paths to an existing HTML template name.
+///
+/// Examples (when the file exists in embedded www or `www_dir`):
+/// - `info` → `info.html`
+/// - `apps` / `apps/` / `apps/index` → `apps/index.html`
+fn resolve_extensionless_html(path: &str, www_dir: Option<&std::path::Path>) -> Option<String> {
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    // Reject path traversal / odd segments
+    if path.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    candidates.push(format!("{path}.html"));
+    if !path.ends_with("/index") && !path.ends_with("index") {
+        candidates.push(format!("{path}/index.html"));
+    } else if path.ends_with("/index") {
+        // apps/index → apps/index.html already covered by first candidate
+    } else if path == "index" {
+        candidates.push("index.html".into());
+    }
+
+    for name in candidates {
+        if www_html_exists(&name, www_dir) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn plain_error(status: StatusCode, message: &str) -> Response {
